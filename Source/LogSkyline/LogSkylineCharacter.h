@@ -112,6 +112,10 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Combat|Animation")
 	UAnimMontage* SwordComboMontage;
 
+	/** 拔剑蒙太奇。播完自动把剑从背后切到右手，并进入持剑状态 */
+	UPROPERTY(EditDefaultsOnly, Category = "Combat|Animation")
+	UAnimMontage* DrawWeaponMontage;
+
 	// ========================================================================
 	//  三、战斗 · 连击配置
 	// ========================================================================
@@ -152,6 +156,14 @@ protected:
 	/** 当前是否持剑。决定攻击时用哪套蒙太奇、哪套连击配置 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Combat|Weapon", meta = (AllowPrivateAccess = "true"))
 	bool bIsArmed = false;
+
+	/** 是否正在播拔剑蒙太奇。期间锁移动、锁攻击，避免动作被打断。
+	 *  纯运行时状态，不需要存进资产 */
+	bool bIsDrawing = false;
+
+	/** 剑挂在背部时的相对变换。BeginPlay 时从组件的初始姿态缓存一份，
+	 *  因为拔剑会把相对变换清零，收剑时要靠它还原成蓝图里调好的背剑姿势 */
+	FTransform SwordBackTransform;
 
 	/** 本次攻击实际播放的蒙太奇。DoAttack 开始时锁定，
 	 *  后续跳段 / 伤害查询 / 结束回调全以它为准，避免中途状态变化串到另一套 */
@@ -225,6 +237,21 @@ protected:
 	/** 攻击输入：按当前武器状态选蒙太奇并播放。蓝图 / UI 也能直接调用 */
 	UFUNCTION(BlueprintCallable, Category="Combat")
 	void DoAttack();
+
+	/** 拔剑输入：播拔剑蒙太奇，期间锁移动与攻击，播完自动切到持剑状态。
+	 *  蓝图里把 IA_DrawWeapon 接到这里 */
+	UFUNCTION(BlueprintCallable, Category = "Combat")
+	void DoDrawWeapon();
+
+	/** 拔剑蒙太奇结束回调。没被打断才算成功，把剑从背后切到右手 */
+	void OnDrawWeaponEnded(UAnimMontage* Montage, bool bInterrupted);
+
+	/** 把剑挂到指定 socket，并把相对变换置零：背部那套偏移是配在相对变换里的，
+	 *  不清掉会带着背剑的旋转一起带到手上 */
+	void AttachSwordToSocket(FName SocketName);
+
+	/** 把剑挂回背后，并还原 BeginPlay 时缓存的背部偏移 */
+	void AttachSwordToBack();
 
 	/** 攻击开始时交给蓝图做表现（音效 / 特效）。C++ 只负责触发，不写实现 */
 	UFUNCTION(BlueprintImplementableEvent, Category="Combat", meta=(DisplayName="On Attack Started"))

@@ -83,6 +83,13 @@ void ALogSkylineCharacter::BeginPlay()
 	// 从满血开始
 	CurrentHP = MaxHP;
 
+	// 缓存背剑姿态：这套偏移是你在蓝图里给 SwordMesh 调好的相对变换，
+	// 拔剑时会被清零，收剑（或调试切回）要靠这份缓存还原。必须放在下面的早退之前
+	if (IsValid(SwordMesh))
+	{
+		SwordBackTransform = SwordMesh->GetRelativeTransform();
+	}
+
 	// 只有本地玩家才建 HUD：联机时每个客户端都有自己的 PlayerController，但只该建自己那份
 	if (!IsLocallyControlled())
 	{
@@ -155,9 +162,9 @@ void ALogSkylineCharacter::Look(const FInputActionValue& Value)
 
 void ALogSkylineCharacter::DoMove(float Right, float Forward)
 {
-	// 攻击期间不接受移动输入。空手的动画自带根运动，引擎本来就会丢弃输入；
-	// 刺击没有根运动，只能在这里挡住，否则会出现“边刺边飘”
-	if (bIsAttacking)
+	// 攻击 / 拔剑期间不接受移动输入。攻击的动画自带根运动，引擎本来就会丢弃输入，
+	// 但拔剑是原地动作、没有根运动，只能在这里挡住，否则会边拔剑边滑步
+	if (bIsAttacking || bIsDrawing)
 	{
 		return;
 	}
@@ -207,8 +214,98 @@ void ALogSkylineCharacter::DoJumpEnd()
 //  三、攻击与连击
 // ============================================================================
 
+// ---------------------------------------------------------------- 武器：拔剑
+
+void ALogSkylineCharacter::DoDrawWeapon()
+{
+	// 守卫：已经持剑、正在拔剑、或者正在攻击（攻击不该被拔剑打断）都不触发
+	if (bIsArmed || bIsDrawing || bIsAttacking)
+	{
+		return;
+	}
+
+	if (!IsValid(DrawWeaponMontage))
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 未指定 DrawWeaponMontage，去 BP_MyplayerCharacter 的 Combat → Animation 里指定 AM_DrawWeapon"));
+		return;
+	}
+
+	UAnimInstance* AnimInstance = IsValid(GetMesh()) ? GetMesh()->GetAnimInstance() : nullptr;
+	if (!IsValid(AnimInstance))
+	{
+		return;
+	}
+
+	// 先置状态再播：播失败要回滚，否则角色会一直锁着动不了
+	bIsDrawing = true;
+
+	const float Duration = AnimInstance->Montage_Play(DrawWeaponMontage);
+	if (Duration <= 0.0f)
+	{
+		bIsDrawing = false;
+		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 拔剑蒙太奇播放失败，检查 AM_DrawWeapon 里是否有带 Slot 的动画段"));
+		return;
+	}
+
+	// 必须在 Montage_Play 之后设委托：Montage_Play 会把上一次的结束委托清空
+	FOnMontageEnded EndDelegate;
+	EndDelegate.BindUObject(this, &ALogSkylineCharacter::OnDrawWeaponEnded);
+	AnimInstance->Montage_SetEndDelegate(EndDelegate, DrawWeaponMontage);
+
+	UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 开始拔剑（%.2f 秒）"), Duration);
+}
+
+void ALogSkylineCharacter::OnDrawWeaponEnded(UAnimMontage* Montage, bool bInterrupted)
+{
+	bIsDrawing = false;
+
+	// 被打断（死亡、切关卡等）不算拔剑成功：保持空手，剑继续留在背后。
+	// 不判断这一项就会出现“剑还在背上，但状态是持剑”的错位
+	if (bInterrupted)
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 拔剑被中断，保持空手"));
+		return;
+	}
+
+	bIsArmed = true;
+	AttachSwordToSocket(TEXT("weapon_r"));
+
+	UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 拔剑完成，持剑状态 = 是"));
+}
+
+void ALogSkylineCharacter::AttachSwordToSocket(FName SocketName)
+{
+	if (!IsValid(SwordMesh) || !IsValid(GetMesh()))
+	{
+		return;
+	}
+
+	// SnapToTarget 系列会把组件的相对位置和旋转都设成 0（等同于“贴到 socket 原点”），
+	// 所以背剑那套偏移不会被带到手上；缩放保持不动，避免剑的大小被改掉
+	SwordMesh->AttachToComponent(GetMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, SocketName);
+}
+
+void ALogSkylineCharacter::AttachSwordToBack()
+{
+	if (!IsValid(SwordMesh) || !IsValid(GetMesh()))
+	{
+		return;
+	}
+
+	// 先用 KeepRelativeTransform 挂回骨架，再把 BeginPlay 缓存的背剑姿势写回去。
+	// 少了第二步，剑会停在 socket 原点（贴在脊柱上、朝前戳）
+	SwordMesh->AttachToComponent(GetMesh(), FAttachmentTransformRules::KeepRelativeTransform, TEXT("weapon_back"));
+	SwordMesh->SetRelativeTransform(SwordBackTransform);
+}
+
 void ALogSkylineCharacter::DoAttack()
 {
+	// 0) 拔剑期间不接受攻击输入：这个动作不能被出招打断，而且剑还没到手上
+	if (bIsDrawing)
+	{
+		return;
+	}
+
 	// 1) 状态守卫：上一次攻击还没结束，就只记下按键时刻，等 CheckCombo 回看
 	if (bIsAttacking)
 	{
@@ -498,7 +595,23 @@ void ALogSkylineCharacter::DamageSelf(float Amount)
 
 void ALogSkylineCharacter::ToggleArmed()
 {
-	// 【临时调试】切换持剑状态，用来在没做拔剑输入前验证两套连招
-	bIsArmed = !bIsArmed;
-	UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 持剑状态 = %s"), bIsArmed ? TEXT("是") : TEXT("否"));
+	// 【调试】有了正式拔剑输入后，这个命令改走同样的流程，
+	// 避免出现“状态是持剑、剑却还在背后”的不一致
+
+	if (bIsArmed)
+	{
+		// 收剑：第 8 站会换成收剑蒙太奇，现在直接切回背后（无过渡动画）
+		if (bIsDrawing || bIsAttacking)
+		{
+			return;
+		}
+
+		bIsArmed = false;
+		AttachSwordToBack();
+		UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 持剑状态 = 否（直接切回背后，暂无收剑动画）"));
+		return;
+	}
+
+	// 拔剑方向和按 1 完全一致：有动画、期间锁移动与攻击
+	DoDrawWeapon();
 }
