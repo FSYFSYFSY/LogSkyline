@@ -290,6 +290,12 @@ public:
 	//  输入 API（玩家输入与 UI 共用同一组入口）
 	// ========================================================================
 
+	/** 动作锁：攻击或拔剑期间为真。
+	 *  蓝图侧的输入逻辑（比如蹲下）也应当据此拦截，否则会出现连招中途蹲下、
+	 *  角色高度突变导致打击判定和动画对不上的情况 */
+	UFUNCTION(BlueprintPure, Category="Combat")
+	bool IsActionLocked() const;
+
 	/** 处理移动：Right 为左右、Forward 为前后 */
 	UFUNCTION(BlueprintCallable, Category="Input")
 	virtual void DoMove(float Right, float Forward);

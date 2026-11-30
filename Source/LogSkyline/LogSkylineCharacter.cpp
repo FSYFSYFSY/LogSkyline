@@ -14,6 +14,8 @@
 #include "LogSkyline.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "CombatDamageable.h"
 #include "Animation/AnimInstance.h"
 #include "Blueprint/UserWidget.h"
@@ -121,9 +123,11 @@ void ALogSkylineCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 	// 绑定输入动作
 	if (UEnhancedInputComponent* EnhancedInputComponent = Cast<UEnhancedInputComponent>(PlayerInputComponent)) {
 
-		// 跳跃：按下起跳，松开停跳
-		EnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Started, this, &ACharacter::Jump);
-		EnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Completed, this, &ACharacter::StopJumping);
+		// 跳跃：按下起跳，松开停跳。
+		// 必须走自己的包装函数，不能直接绑 ACharacter::Jump —— 直接绑就没有任何地方能拦住
+		// 攻击 / 拔剑期间的起跳，会出现“连招中途跳起来、根运动把角色带到半空”的错位
+		EnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Started, this, &ALogSkylineCharacter::DoJumpStart);
+		EnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Completed, this, &ALogSkylineCharacter::DoJumpEnd);
 
 		// 移动
 		EnhancedInputComponent->BindAction(MoveAction, ETriggerEvent::Triggered, this, &ALogSkylineCharacter::Move);
@@ -140,6 +144,13 @@ void ALogSkylineCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 	{
 		UE_LOG(LogLogSkyline, Error, TEXT("'%s' Failed to find an Enhanced Input component! This template is built to use the Enhanced Input system. If you intend to use the legacy system, then you will need to update this C++ file."), *GetNameSafe(this));
 	}
+}
+
+bool ALogSkylineCharacter::IsActionLocked() const
+{
+	// 攻击和拔剑都要求角色保持位置与高度稳定：攻击的位移由根运动决定，
+	// 拔剑是原地动作，两段时间里任何额外的移动 / 跳跃 / 蹲下都会让动画和实际位置对不上
+	return bIsAttacking || bIsDrawing;
 }
 
 void ALogSkylineCharacter::Move(const FInputActionValue& Value)
@@ -164,7 +175,7 @@ void ALogSkylineCharacter::DoMove(float Right, float Forward)
 {
 	// 攻击 / 拔剑期间不接受移动输入。攻击的动画自带根运动，引擎本来就会丢弃输入，
 	// 但拔剑是原地动作、没有根运动，只能在这里挡住，否则会边拔剑边滑步
-	if (bIsAttacking || bIsDrawing)
+	if (IsActionLocked())
 	{
 		return;
 	}
@@ -199,6 +210,13 @@ void ALogSkylineCharacter::DoLook(float Yaw, float Pitch)
 
 void ALogSkylineCharacter::DoJumpStart()
 {
+	// 攻击 / 拔剑期间不接受起跳：这两段时间角色的水平位移由动画或原地动作决定，
+	// 一旦离地，根运动和落点会完全对不上，收招时角色会卡在半空或直接弹回原点
+	if (IsActionLocked())
+	{
+		return;
+	}
+
 	// 触发跳跃
 	Jump();
 }
@@ -283,6 +301,36 @@ void ALogSkylineCharacter::AttachSwordToSocket(FName SocketName)
 	// SnapToTarget 系列会把组件的相对位置和旋转都设成 0（等同于“贴到 socket 原点”），
 	// 所以背剑那套偏移不会被带到手上；缩放保持不动，避免剑的大小被改掉
 	SwordMesh->AttachToComponent(GetMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, SocketName);
+
+	// 临时诊断：socket 名解析不到时 AttachToComponent 不会报错，只会把剑贴到网格体原点（角色脚下），
+	// 和“socket 位置算错”在画面上完全一样。这里把解析结果和两个世界坐标一起打出来，一次分清是哪一种
+	UE_LOG(LogLogSkyline, Warning,
+		TEXT("[Weapon] 请求 socket=%s → 解析到骨骼=%s；剑世界坐标=%s；hand_r 世界坐标=%s"),
+		*SocketName.ToString(),
+		*GetMesh()->GetSocketBoneName(SocketName).ToString(),
+		*SwordMesh->GetComponentLocation().ToCompactString(),
+		*GetMesh()->GetSocketLocation(TEXT("hand_r")).ToCompactString());
+
+	// 同名网格体资产可能分布在多个目录（复制过资产就会这样），编辑器里改的那份和运行时真正加载的那份
+	// 未必是同一个。这里把运行时资产的完整路径和它自带的 socket 清单一起打出来，直接排除“改错文件”
+	const USkeletalMesh* RuntimeMesh = GetMesh()->GetSkeletalMeshAsset();
+	if (RuntimeMesh)
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 运行时网格体资产 = %s"), *RuntimeMesh->GetPathName());
+
+		const TArray<USkeletalMeshSocket*>& MeshSockets = RuntimeMesh->GetMeshOnlySocketList();
+		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 该资产自带 socket 共 %d 个"), MeshSockets.Num());
+
+		for (const USkeletalMeshSocket* Socket : MeshSockets)
+		{
+			if (IsValid(Socket))
+			{
+				UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon]   socket=%s → 骨骼=%s"),
+					*Socket->SocketName.ToString(),
+					*Socket->BoneName.ToString());
+			}
+		}
+	}
 }
 
 void ALogSkylineCharacter::AttachSwordToBack()
