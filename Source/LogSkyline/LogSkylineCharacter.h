@@ -161,6 +161,10 @@ protected:
 	 *  纯运行时状态，不需要存进资产 */
 	bool bIsDrawing = false;
 
+	/** 是否正在播收剑蒙太奇。和 bIsDrawing 对称：同样锁移动、锁攻击。
+	 *  单独一个标志位是必要的 —— 两个动作方向相反，但都需要“正在切换武器”这个语义 */
+	bool bIsSheathing = false;
+
 	/** 剑挂在背部时的相对变换。BeginPlay 时从组件的初始姿态缓存一份，
 	 *  因为拔剑会把相对变换清零，收剑时要靠它还原成蓝图里调好的背剑姿势 */
 	FTransform SwordBackTransform;
@@ -245,6 +249,15 @@ protected:
 
 	/** 拔剑蒙太奇结束回调。没被打断才算成功，把剑从背后切到右手 */
 	void OnDrawWeaponEnded(UAnimMontage* Montage, bool bInterrupted);
+
+	/** 收剑：把拔剑蒙太奇倒着播一遍，播完把剑挂回背后。
+	 *  项目里没有专门的收剑动画，倒放拔剑动作在语义上正好是“把剑放回去”。
+	 *  一般不用直接调，DoDrawWeapon 会在已持剑时自动转到这里 */
+	UFUNCTION(BlueprintCallable, Category = "Combat")
+	void DoSheathWeapon();
+
+	/** 收剑蒙太奇结束回调。没被打断才算成功，把剑从右手挂回背后 */
+	void OnSheathWeaponEnded(UAnimMontage* Montage, bool bInterrupted);
 
 	/** 把剑挂到指定 socket，并把相对变换置零：背部那套偏移是配在相对变换里的，
 	 *  不清掉会带着背剑的旋转一起带到手上 */

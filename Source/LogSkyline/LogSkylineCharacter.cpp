@@ -14,8 +14,7 @@
 #include "LogSkyline.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
-#include "Engine/SkeletalMesh.h"
-#include "Engine/SkeletalMeshSocket.h"
+#include "Animation/AnimMontage.h"
 #include "CombatDamageable.h"
 #include "Animation/AnimInstance.h"
 #include "Blueprint/UserWidget.h"
@@ -148,9 +147,9 @@ void ALogSkylineCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 
 bool ALogSkylineCharacter::IsActionLocked() const
 {
-	// 攻击和拔剑都要求角色保持位置与高度稳定：攻击的位移由根运动决定，
-	// 拔剑是原地动作，两段时间里任何额外的移动 / 跳跃 / 蹲下都会让动画和实际位置对不上
-	return bIsAttacking || bIsDrawing;
+	// 攻击和拔剑、收剑都要求角色保持位置与高度稳定：攻击的位移由根运动决定，
+	// 拔剑 / 收剑是原地动作，两段时间里任何额外的移动 / 跳跃 / 蹲下都会让动画和实际位置对不上
+	return bIsAttacking || bIsDrawing || bIsSheathing;
 }
 
 void ALogSkylineCharacter::Move(const FInputActionValue& Value)
@@ -236,8 +235,15 @@ void ALogSkylineCharacter::DoJumpEnd()
 
 void ALogSkylineCharacter::DoDrawWeapon()
 {
-	// 守卫：已经持剑、正在拔剑、或者正在攻击（攻击不该被拔剑打断）都不触发
-	if (bIsArmed || bIsDrawing || bIsAttacking)
+	// 已经持剑 → 转去收剑：同一个键来回切换，蓝图只需要接一个入口
+	if (bIsArmed)
+	{
+		DoSheathWeapon();
+		return;
+	}
+
+	// 守卫：正在拔剑 / 收剑、或者正在攻击（攻击不该被拔剑打断）都不触发
+	if (bIsDrawing || bIsSheathing || bIsAttacking)
 	{
 		return;
 	}
@@ -291,6 +297,62 @@ void ALogSkylineCharacter::OnDrawWeaponEnded(UAnimMontage* Montage, bool bInterr
 	UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 拔剑完成，持剑状态 = 是"));
 }
 
+void ALogSkylineCharacter::DoSheathWeapon()
+{
+	// 守卫：没持剑、正在拔剑 / 收剑、正在攻击，都不触发
+	if (!bIsArmed || bIsDrawing || bIsSheathing || bIsAttacking)
+	{
+		return;
+	}
+
+	if (!IsValid(DrawWeaponMontage))
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 未指定 DrawWeaponMontage，收剑无法倒放"));
+		return;
+	}
+
+	UAnimInstance* AnimInstance = IsValid(GetMesh()) ? GetMesh()->GetAnimInstance() : nullptr;
+	if (!IsValid(AnimInstance))
+	{
+		return;
+	}
+
+	// 先置状态再播：播失败要回滚，否则角色会一直锁着动不了
+	bIsSheathing = true;
+
+	// 负的播放速率 = 倒放：把拔剑蒙太奇从末帧拉回首帧，视觉上正好是“把剑放回背后”。
+	// 注意 Montage_Play 传负速率时返回的是负的时长，所以这里不能用 Duration <= 0 判断失败，
+	// 只能播完再看结束回调有没有被打断
+	AnimInstance->Montage_Play(DrawWeaponMontage, -1.0f);
+
+	// 倒放必须显式把播放位置拨到末尾，否则它会从第 0 帧往回走，一启动就结束
+	AnimInstance->Montage_SetPosition(DrawWeaponMontage, DrawWeaponMontage->GetPlayLength());
+
+	// 委托必须在 Montage_Play 之后设
+	FOnMontageEnded EndDelegate;
+	EndDelegate.BindUObject(this, &ALogSkylineCharacter::OnSheathWeaponEnded);
+	AnimInstance->Montage_SetEndDelegate(EndDelegate, DrawWeaponMontage);
+
+	UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 开始收剑（倒放 %.2f 秒）"), DrawWeaponMontage->GetPlayLength());
+}
+
+void ALogSkylineCharacter::OnSheathWeaponEnded(UAnimMontage* Montage, bool bInterrupted)
+{
+	bIsSheathing = false;
+
+	// 被打断（死亡、切关卡等）时保持持剑：剑还在手上，状态不能提前改成空手
+	if (bInterrupted)
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 收剑被中断，保持持剑"));
+		return;
+	}
+
+	bIsArmed = false;
+	AttachSwordToBack();
+
+	UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 收剑完成，持剑状态 = 否"));
+}
+
 void ALogSkylineCharacter::AttachSwordToSocket(FName SocketName)
 {
 	if (!IsValid(SwordMesh) || !IsValid(GetMesh()))
@@ -302,34 +364,13 @@ void ALogSkylineCharacter::AttachSwordToSocket(FName SocketName)
 	// 所以背剑那套偏移不会被带到手上；缩放保持不动，避免剑的大小被改掉
 	SwordMesh->AttachToComponent(GetMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, SocketName);
 
-	// 临时诊断：socket 名解析不到时 AttachToComponent 不会报错，只会把剑贴到网格体原点（角色脚下），
-	// 和“socket 位置算错”在画面上完全一样。这里把解析结果和两个世界坐标一起打出来，一次分清是哪一种
-	UE_LOG(LogLogSkyline, Warning,
-		TEXT("[Weapon] 请求 socket=%s → 解析到骨骼=%s；剑世界坐标=%s；hand_r 世界坐标=%s"),
-		*SocketName.ToString(),
-		*GetMesh()->GetSocketBoneName(SocketName).ToString(),
-		*SwordMesh->GetComponentLocation().ToCompactString(),
-		*GetMesh()->GetSocketLocation(TEXT("hand_r")).ToCompactString());
-
-	// 同名网格体资产可能分布在多个目录（复制过资产就会这样），编辑器里改的那份和运行时真正加载的那份
-	// 未必是同一个。这里把运行时资产的完整路径和它自带的 socket 清单一起打出来，直接排除“改错文件”
-	const USkeletalMesh* RuntimeMesh = GetMesh()->GetSkeletalMeshAsset();
-	if (RuntimeMesh)
+	// 名错时 AttachToComponent 不会报错，只会把剑静默贴到网格体原点（角色脚下），
+	// 表现和“socket 位置算错”一模一样。这里留一条提示，省得下次再从脚底查起
+	if (!GetMesh()->DoesSocketExist(SocketName))
 	{
-		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 运行时网格体资产 = %s"), *RuntimeMesh->GetPathName());
-
-		const TArray<USkeletalMeshSocket*>& MeshSockets = RuntimeMesh->GetMeshOnlySocketList();
-		UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon] 该资产自带 socket 共 %d 个"), MeshSockets.Num());
-
-		for (const USkeletalMeshSocket* Socket : MeshSockets)
-		{
-			if (IsValid(Socket))
-			{
-				UE_LOG(LogLogSkyline, Warning, TEXT("[Weapon]   socket=%s → 骨骼=%s"),
-					*Socket->SocketName.ToString(),
-					*Socket->BoneName.ToString());
-			}
-		}
+		UE_LOG(LogLogSkyline, Warning,
+			TEXT("[Weapon] 找不到 socket「%s」，剑会落在网格体原点（角色脚下）。检查骨架或网格体上是否建了这个插槽"),
+			*SocketName.ToString());
 	}
 }
 
@@ -348,8 +389,17 @@ void ALogSkylineCharacter::AttachSwordToBack()
 
 void ALogSkylineCharacter::DoAttack()
 {
-	// 0) 拔剑期间不接受攻击输入：这个动作不能被出招打断，而且剑还没到手上
-	if (bIsDrawing)
+	// 空中目前不出招：地面连招的蒙太奇带根运动，浮空播放会被动画推离落点，
+	// 落地时位置和动画完全对不上，收招还会因为 bIsAttacking 未清而僵住。
+	// 【以后要加空中攻击】把这里从「拒绝」改成「换成另一套蒙太奇」即可，
+	// 具体入口是 SelectComboMontage —— 它本来就是按状态挑动作的函数
+	if (GetCharacterMovement()->IsFalling())
+	{
+		return;
+	}
+
+	// 0) 拔剑 / 收剑期间不接受攻击输入：这两个动作不能被出招打断，而且剑的位置还在变化中
+	if (bIsDrawing || bIsSheathing)
 	{
 		return;
 	}
@@ -648,15 +698,8 @@ void ALogSkylineCharacter::ToggleArmed()
 
 	if (bIsArmed)
 	{
-		// 收剑：第 8 站会换成收剑蒙太奇，现在直接切回背后（无过渡动画）
-		if (bIsDrawing || bIsAttacking)
-		{
-			return;
-		}
-
-		bIsArmed = false;
-		AttachSwordToBack();
-		UE_LOG(LogLogSkyline, Log, TEXT("[Weapon] 持剑状态 = 否（直接切回背后，暂无收剑动画）"));
+		// 收剑：和按 1 走完全相同的流程，倒放拔剑蒙太奇再挂回背后
+		DoSheathWeapon();
 		return;
 	}
 
