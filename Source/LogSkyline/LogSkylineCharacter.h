@@ -15,7 +15,6 @@ class UCameraComponent;
 class UInputAction;
 class UAnimMontage;
 class UCombatLifeBar;
-class UStaticMeshComponent;
 struct FInputActionValue;
 
 /**
@@ -40,8 +39,8 @@ struct FComboStepInfo
 DECLARE_LOG_CATEGORY_EXTERN(LogTemplateCharacter, Log, All);
 
 /**
- *  可被玩家操控的第三人称角色。
- *  自带环绕相机、空手 / 持剑两套连招、受击与血量。
+ *  可被玩家操控的第三人称角色（空手基础版）。
+ *  自带环绕相机、空手连招、受击与血量；持剑的部分在 ASwordmanCharacter。
  *
  *  本文件的排版约定（加新成员时照此归位）：
  *    private   → 纯内部组件，蓝图只需要只读
@@ -67,11 +66,6 @@ private:
 	/** 跟随相机 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
 	UCameraComponent* FollowCamera;
-
-	/** 剑的静态网格体。初始挂在骨架的 weapon_back socket 上，拔剑时由 C++ 切到 weapon_r。
-	 *  用哪个网格体在角色蓝图的组件详情里指定 */
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Combat|Weapon", meta = (AllowPrivateAccess = "true"))
-	TObjectPtr<UStaticMeshComponent> SwordMesh;
 
 protected:
 
@@ -107,14 +101,8 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Combat|Animation")
 	UAnimMontage* AttackMontage;
 
-	/** 持剑三段刺击蒙太奇。Section 名与 AttackMontage 相同（Melee01/02/03），
-	 *  这样跳段逻辑两套共用，区别只在“播哪一个” */
-	UPROPERTY(EditDefaultsOnly, Category = "Combat|Animation")
-	UAnimMontage* SwordComboMontage;
-
-	/** 拔剑蒙太奇。播完自动把剑从背后切到右手，并进入持剑状态 */
-	UPROPERTY(EditDefaultsOnly, Category = "Combat|Animation")
-	UAnimMontage* DrawWeaponMontage;
+	/** 持剑的蒙太奇（剑的连招、拔剑 / 收剑）都在 ASwordmanCharacter 里，
+	 *  父类不持有任何与剑相关的资源 */
 
 	// ========================================================================
 	//  三、战斗 · 连击配置
@@ -132,13 +120,8 @@ protected:
 		{ FName(TEXT("Melee03")), 2.0f }
 	};
 
-	/** 持剑连招配置：Section 名 + 每段伤害（1 / 1 / 2） */
-	UPROPERTY(EditAnywhere, Category = "Combat|Combo")
-	TArray<FComboStepInfo> SwordComboSteps = {
-		{ FName(TEXT("Melee01")), 1.0f },
-		{ FName(TEXT("Melee02")), 1.0f },
-		{ FName(TEXT("Melee03")), 2.0f }
-	};
+	/** 持剑的伤害表在 ASwordmanCharacter 里（SwordComboSteps），
+	 *  父类只负责空手这一套 */
 
 	// ========================================================================
 	//  四、战斗 · 运行时状态
@@ -152,22 +135,6 @@ protected:
 
 	/** 当前连击段索引，纯运行时状态，不暴露 */
 	int32 ComboCount = 0;
-
-	/** 当前是否持剑。决定攻击时用哪套蒙太奇、哪套连击配置 */
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Combat|Weapon", meta = (AllowPrivateAccess = "true"))
-	bool bIsArmed = false;
-
-	/** 是否正在播拔剑蒙太奇。期间锁移动、锁攻击，避免动作被打断。
-	 *  纯运行时状态，不需要存进资产 */
-	bool bIsDrawing = false;
-
-	/** 是否正在播收剑蒙太奇。和 bIsDrawing 对称：同样锁移动、锁攻击。
-	 *  单独一个标志位是必要的 —— 两个动作方向相反，但都需要“正在切换武器”这个语义 */
-	bool bIsSheathing = false;
-
-	/** 剑挂在背部时的相对变换。BeginPlay 时从组件的初始姿态缓存一份，
-	 *  因为拔剑会把相对变换清零，收剑时要靠它还原成蓝图里调好的背剑姿势 */
-	FTransform SwordBackTransform;
 
 	/** 本次攻击实际播放的蒙太奇。DoAttack 开始时锁定，
 	 *  后续跳段 / 伤害查询 / 结束回调全以它为准，避免中途状态变化串到另一套 */
@@ -238,33 +205,17 @@ protected:
 	//  八、战斗逻辑
 	// ========================================================================
 
-	/** 攻击输入：按当前武器状态选蒙太奇并播放。蓝图 / UI 也能直接调用 */
+	/** 出招前的许可判断。基础角色没有装备要切换，一律放行；
+	 *  做成虚函数是为了让子类能追加自己的限制，而父类不需要知道“剑”这种具体存在——
+	 *  父类只回答“现在能不能起手”，具体原因由子类决定 */
+	virtual bool CanBeginAttack() const;
+
+	/** 攻击输入：按当前状态选蒙太奇并播放。蓝图 / UI 也能直接调用 */
 	UFUNCTION(BlueprintCallable, Category="Combat")
 	void DoAttack();
 
-	/** 拔剑输入：播拔剑蒙太奇，期间锁移动与攻击，播完自动切到持剑状态。
-	 *  蓝图里把 IA_DrawWeapon 接到这里 */
-	UFUNCTION(BlueprintCallable, Category = "Combat")
-	void DoDrawWeapon();
-
-	/** 拔剑蒙太奇结束回调。没被打断才算成功，把剑从背后切到右手 */
-	void OnDrawWeaponEnded(UAnimMontage* Montage, bool bInterrupted);
-
-	/** 收剑：把拔剑蒙太奇倒着播一遍，播完把剑挂回背后。
-	 *  项目里没有专门的收剑动画，倒放拔剑动作在语义上正好是“把剑放回去”。
-	 *  一般不用直接调，DoDrawWeapon 会在已持剑时自动转到这里 */
-	UFUNCTION(BlueprintCallable, Category = "Combat")
-	void DoSheathWeapon();
-
-	/** 收剑蒙太奇结束回调。没被打断才算成功，把剑从右手挂回背后 */
-	void OnSheathWeaponEnded(UAnimMontage* Montage, bool bInterrupted);
-
-	/** 把剑挂到指定 socket，并把相对变换置零：背部那套偏移是配在相对变换里的，
-	 *  不清掉会带着背剑的旋转一起带到手上 */
-	void AttachSwordToSocket(FName SocketName);
-
-	/** 把剑挂回背后，并还原 BeginPlay 时缓存的背部偏移 */
-	void AttachSwordToBack();
+	/** 拔剑 / 收剑的整套流程在 ASwordmanCharacter 里，
+	 *  父类不认识武器，只提供 DoAttack 这条出招入口 */
 
 	/** 攻击开始时交给蓝图做表现（音效 / 特效）。C++ 只负责触发，不写实现 */
 	UFUNCTION(BlueprintImplementableEvent, Category="Combat", meta=(DisplayName="On Attack Started"))
@@ -277,11 +228,13 @@ protected:
 	/** 按当前连击段取伤害 */
 	float GetDamageForCurrentComboStep() const;
 
-	/** 按当前武器状态选出这次该播的蒙太奇。持剑但没配蒙太奇时返回 nullptr 并打警告 */
-	UAnimMontage* SelectComboMontage() const;
+	/** 选出这次该播的蒙太奇。基础角色只有空手一套。
+	 *  虚函数：持剑角色会重写它，在持剑时换成剑的连招 */
+	virtual UAnimMontage* SelectComboMontage() const;
 
-	/** 取出与 ActiveComboMontage 配套的连击配置，保证蒙太奇和伤害表不会错配 */
-	const TArray<FComboStepInfo>& GetActiveComboSteps() const;
+	/** 取出与 ActiveComboMontage 配套的连击配置，保证蒙太奇和伤害表不会错配。
+	 *  虚函数：和 SelectComboMontage 配对，蒙太奇换到哪一套，伤害表就要跟着换 */
+	virtual const TArray<FComboStepInfo>& GetActiveComboSteps() const;
 
 	// ========================================================================
 	//  九、死亡表现
@@ -303,11 +256,20 @@ public:
 	//  输入 API（玩家输入与 UI 共用同一组入口）
 	// ========================================================================
 
-	/** 动作锁：攻击或拔剑期间为真。
+	/** 动作锁：攻击或换武器期间为真，用于「不许跳跃、不许蹲下」这类整动作拦截。
 	 *  蓝图侧的输入逻辑（比如蹲下）也应当据此拦截，否则会出现连招中途蹲下、
-	 *  角色高度突变导致打击判定和动画对不上的情况 */
+	 *  角色高度突变导致打击判定和动画对不上的情况。
+	 *  注意：移动不走这个函数，走 IsMoveLocked —— 换武器期间必须允许 WASD。
+	 *  虚函数：子类有自己的动作（比如换武器）时重写它，追加自己的锁 */
 	UFUNCTION(BlueprintPure, Category="Combat")
-	bool IsActionLocked() const;
+	virtual bool IsActionLocked() const;
+
+	/** 移动锁：只在攻击期间为真，专管「能不能走」这一条。
+	 *  和 IsActionLocked 的分工：那个锁整动作（移动 / 跳跃 / 蹲下一起停），
+	 *  这个只锁移动 —— 换武器是原地动作，玩家在空中换武器时还要靠 WASD 控制飘移方向，
+	 *  一并锁掉会让角色悬在半空动不了。
+	 *  虚函数：以后若有角色换武器时也必须站定（比如重甲），override 它即可 */
+	virtual bool IsMoveLocked() const;
 
 	/** 处理移动：Right 为左右、Forward 为前后 */
 	UFUNCTION(BlueprintCallable, Category="Input")
@@ -374,10 +336,5 @@ public:
 	/** 【临时测试】PIE 控制台输入 DamageSelf 1 给自己扣血，用来验证 HUD。验证完删掉 */
 	UFUNCTION(Exec)
 	void DamageSelf(float Amount = 1.0f);
-
-	/** 【临时调试】PIE 控制台输入 ToggleArmed 切换持剑状态。
-	 *  以后接了“按 1 拔剑”的输入，直接复用这个开关即可 */
-	UFUNCTION(Exec)
-	void ToggleArmed();
 
 };
