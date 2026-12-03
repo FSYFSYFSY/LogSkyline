@@ -19,6 +19,8 @@
 #include "Blueprint/UserWidget.h"
 #include "CombatLifeBar.h"
 #include "Engine/DamageEvents.h"
+#include "Inventory/InventoryComponent.h"
+#include "Inventory/InventoryItem.h"
 
 
 // ============================================================================
@@ -62,6 +64,9 @@ ALogSkylineCharacter::ALogSkylineCharacter()
 	FollowCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("FollowCamera"));
 	FollowCamera->SetupAttachment(CameraBoom, USpringArmComponent::SocketName);
 	FollowCamera->bUsePawnControlRotation = false;
+
+	// 背包：挂在角色上而不是放进角色类里，逻辑独立，以后 NPC / 箱子可以直接复用
+	Inventory = CreateDefaultSubobject<UInventoryComponent>(TEXT("Inventory"));
 
 	// 提示：骨骼网格体和动画蓝图在派生的角色蓝图里指定，避免 C++ 里硬引用资产
 	// 剑的组件在 ASwordmanCharacter 的构造函数里创建，基础角色身上没有武器
@@ -121,6 +126,11 @@ void ALogSkylineCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 		// 攻击：按下即触发一次，不需要持续按住
 		EnhancedInputComponent->BindAction(AttackAction, ETriggerEvent::Started, this, &ALogSkylineCharacter::DoAttack);
 
+		// 蹲下：按下蹲、松开站，和跳跃一样是一对事件。
+		// 键位仍然配在 IMC_Default 里，这里只接「动作 → 函数」这一段
+		EnhancedInputComponent->BindAction(CrouchAction, ETriggerEvent::Started, this, &ALogSkylineCharacter::DoCrouchStart);
+		EnhancedInputComponent->BindAction(CrouchAction, ETriggerEvent::Completed, this, &ALogSkylineCharacter::DoCrouchEnd);
+
 	}
 	else
 	{
@@ -138,10 +148,10 @@ bool ALogSkylineCharacter::IsActionLocked() const
 
 bool ALogSkylineCharacter::IsMoveLocked() const
 {
-	// 只有攻击锁移动：攻击的位移由根运动决定，再叠加移动输入会让角色被推离动画轨迹。
-	// 换武器不锁 —— 拔剑 / 收剑是原地动作，空中换武器时还要靠 WASD 控制飘移方向，
-	// 锁住会让角色在空中僵在原地（地面则表现为上下半身脱节的滑步）
-	return bIsAttacking;
+	// 只锁地面攻击：地面连招的位移由根运动决定，再叠加移动输入会让角色被推离动画轨迹。
+	// 换武器不锁 —— 拔剑 / 收剑是原地动作，空中换武器时还要靠 WASD 控制飘移方向。
+	// 空中攻击也不锁 —— 跳跃弧线上把 WASD 掐掉，角色会直接定在半空
+	return bIsAttacking && !bIsAirAttacking;
 }
 
 void ALogSkylineCharacter::Move(const FInputActionValue& Value)
@@ -219,6 +229,27 @@ void ALogSkylineCharacter::DoJumpEnd()
 	StopJumping();
 }
 
+void ALogSkylineCharacter::DoCrouchStart()
+{
+	// 和起跳同样的理由：攻击 / 拔剑期间不许改变站姿。
+	// 攻击带着根运动往前位移，这时候把胶囊体从站姿高度压成蹲姿高度，
+	// 动画里角色的脚和实际碰撞体就会错开，收招还会弹一下
+	if (IsActionLocked())
+	{
+		return;
+	}
+
+	// Crouch() 会自己检查头顶空间（空间不够就蹲不下去），不需要这里预判
+	Crouch();
+}
+
+void ALogSkylineCharacter::DoCrouchEnd()
+{
+	// 松开就站起来，不看动作锁：否则攻击中松手会被丢掉，
+	// 玩家得再按一次 C 才能起身
+	UnCrouch();
+}
+
 
 // ============================================================================
 //  三、攻击与连击
@@ -233,15 +264,6 @@ bool ALogSkylineCharacter::CanBeginAttack() const
 
 void ALogSkylineCharacter::DoAttack()
 {
-	// 空中目前不出招：地面连招的蒙太奇带根运动，浮空播放会被动画推离落点，
-	// 落地时位置和动画完全对不上，收招还会因为 bIsAttacking 未清而僵住。
-	// 【以后要加空中攻击】把这里从「拒绝」改成「换成另一套蒙太奇」即可，
-	// 具体入口是 SelectComboMontage —— 它本来就是按状态挑动作的函数
-	if (GetCharacterMovement()->IsFalling())
-	{
-		return;
-	}
-
 	// 0) 出招许可：换武器（拔剑 / 收剑）期间不放行，具体规则见 CanBeginAttack
 	if (!CanBeginAttack())
 	{
@@ -255,11 +277,20 @@ void ALogSkylineCharacter::DoAttack()
 		return;
 	}
 
-	// 2) 资源守卫：选出这次该播的蒙太奇
-	UAnimMontage* MontageToPlay = SelectComboMontage();
+	// 2) 资源守卫：按姿态挑蒙太奇 —— 地面走连招，空中走空中攻击。
+	//    空中这套是独立资源，因为地面连招带根运动，浮空播放会被动画推离落点
+	const bool bInAir = GetCharacterMovement()->IsFalling();
+	UAnimMontage* MontageToPlay = bInAir ? SelectAirAttackMontage() : SelectComboMontage();
+
 	if (!IsValid(MontageToPlay))
 	{
-		UE_LOG(LogLogSkyline, Warning, TEXT("[Combo] 当前状态下没有可用的攻击蒙太奇，检查 AttackMontage 是否已指定"));
+		// 地面拿不到蒙太奇 = 配置遗漏，必须点名；
+		// 空中拿不到 = 这个角色本来就没做空中攻击（父类默认返回空），静默返回，
+		// 否则每次跳着按 A 都会刷一条警告
+		if (!bInAir)
+		{
+			UE_LOG(LogLogSkyline, Warning, TEXT("[Combo] 当前状态下没有可用的攻击蒙太奇，检查 AttackMontage 是否已指定"));
+		}
 		return;
 	}
 
@@ -277,11 +308,13 @@ void ALogSkylineCharacter::DoAttack()
 	}
 
 	bIsAttacking = true;
+	bIsAirAttacking = bInAir;             // 决定这次攻击要不要锁移动（空中不锁）
 	ComboCount = 0;
 	ActiveComboMontage = MontageToPlay;   // 锁定本次使用的那一套，后续跳段 / 伤害都以它为准
 
-	// 配置自检：数组少于两项时，连招只可能停在第一段，提前在日志里点名，避免静默失效
-	if (GetActiveComboSteps().Num() < 2)
+	// 配置自检：数组少于两项时，连招只可能停在第一段，提前在日志里点名，避免静默失效。
+	// 空中攻击本来就是单段，不参与这项自检
+	if (!bInAir && GetActiveComboSteps().Num() < 2)
 	{
 		UE_LOG(LogLogSkyline, Warning, TEXT("[Combo] 当前连击配置只有 %d 项，缺少后续 Section，连招会退化为单段"), GetActiveComboSteps().Num());
 	}
@@ -294,6 +327,7 @@ void ALogSkylineCharacter::DoAttack()
 	EndDelegate.BindLambda([this](UAnimMontage*, bool)
 	{
 		bIsAttacking = false;
+		bIsAirAttacking = false;
 	});
 	AnimInstance->Montage_SetEndDelegate(EndDelegate, MontageToPlay);
 }
@@ -303,6 +337,14 @@ UAnimMontage* ALogSkylineCharacter::SelectComboMontage() const
 	// 基础角色只有空手一套。持剑角色会重写本函数，
 	// 在持剑时换成剑的连招（并在没配资源时打警告）
 	return AttackMontage;
+}
+
+UAnimMontage* ALogSkylineCharacter::SelectAirAttackMontage() const
+{
+	// 基础角色没有空中动作：返回空表示「跳起来按 A 什么也不做」。
+	// 与旧版在 DoAttack 开头直接 return 的效果一致，但改成了可替换的口子 ——
+	// 有空中动作的角色重写本函数返回自己的蒙太奇，父类流程一行不用改
+	return nullptr;
 }
 
 const TArray<FComboStepInfo>& ALogSkylineCharacter::GetActiveComboSteps() const
@@ -518,4 +560,41 @@ void ALogSkylineCharacter::DamageSelf(float Amount)
 {
 	// 【临时测试】走和真实受击完全相同的链路，用来验证 HUD
 	ApplyDamage(Amount, this, GetActorLocation() + FVector(0.0f, 0.0f, 50.0f), FVector::ZeroVector);
+}
+
+void ALogSkylineCharacter::AddTestItem(const FString& AssetPath, int32 Amount)
+{
+	if (!Inventory)
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[背包] 角色身上没有背包组件"));
+		return;
+	}
+
+	if (AssetPath.IsEmpty() || Amount <= 0)
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[背包] 用法：AddTestItem <物品资产路径> <数量>，例如 AddTestItem /Game/Myplayer/Items/DA_Herb 5"));
+		return;
+	}
+
+	// 按路径动态加载：测试命令不能把资产写死，否则每加一种物品都要改代码重编译
+	UInventoryItem* Item = LoadObject<UInventoryItem>(nullptr, *AssetPath);
+	if (!Item)
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[背包] 找不到物品资产：%s（要填 Content 下的路径，例如 /Game/Myplayer/Items/DA_Herb）"), *AssetPath);
+		return;
+	}
+
+	const int32 Remaining = Inventory->AddItem(Item, Amount);
+	UE_LOG(LogLogSkyline, Log, TEXT("[背包] 请求加入 %d 个，没装下 %d 个"), Amount, Remaining);
+
+	// 加完立刻打印一次，省得再敲一次 DumpInventory
+	Inventory->DumpToLog();
+}
+
+void ALogSkylineCharacter::DumpInventory()
+{
+	if (Inventory)
+	{
+		Inventory->DumpToLog();
+	}
 }

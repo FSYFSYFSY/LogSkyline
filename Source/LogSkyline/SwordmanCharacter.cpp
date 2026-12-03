@@ -5,6 +5,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimMontage.h"
+#include "EnhancedInputComponent.h"
 #include "LogSkyline.h"
 
 
@@ -38,6 +39,21 @@ void ASwordmanCharacter::BeginPlay()
 	if (IsValid(SwordMesh))
 	{
 		SwordBackTransform = SwordMesh->GetRelativeTransform();
+	}
+}
+
+void ASwordmanCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
+{
+	// 先把父类的四条绑定接上（跳跃 / 移动 / 视角 / 攻击）。
+	// 漏掉这一句不会报错，只会表现为“角色只能在原地按键、什么都做不了” —— 因为
+	// 父类的 SetupPlayerInputComponent 被整个覆盖掉了
+	Super::SetupPlayerInputComponent(PlayerInputComponent);
+
+	if (UEnhancedInputComponent* EnhancedInputComponent = Cast<UEnhancedInputComponent>(PlayerInputComponent))
+	{
+		// 拔剑 / 收剑：按下触发一次。DoDrawWeapon 内部自己判断该拔还是该收，
+		// 所以这里不需要像蹲下那样接两个事件
+		EnhancedInputComponent->BindAction(DrawWeaponAction, ETriggerEvent::Started, this, &ASwordmanCharacter::DoDrawWeapon);
 	}
 }
 
@@ -247,8 +263,33 @@ UAnimMontage* ASwordmanCharacter::SelectComboMontage() const
 	return Super::SelectComboMontage();
 }
 
+UAnimMontage* ASwordmanCharacter::SelectAirAttackMontage() const
+{
+	// 持剑时用剑的空中动作；没配就明确报错，否则玩家在空中按 A 会毫无反应
+	if (bIsArmed)
+	{
+		if (!IsValid(SwordAirAttackMontage))
+		{
+			UE_LOG(LogLogSkyline, Warning, TEXT("[Combo] 已持剑但 SwordAirAttackMontage 未指定，请在角色蓝图里指定空中攻击蒙太奇"));
+			return nullptr;
+		}
+
+		return SwordAirAttackMontage;
+	}
+
+	// 空手：交回父类（父类没有空中动作，返回空）
+	return Super::SelectAirAttackMontage();
+}
+
 const TArray<FComboStepInfo>& ASwordmanCharacter::GetActiveComboSteps() const
 {
+	// 空中攻击用自己的伤害表。放在最前面是因为和地面两套互斥、且更具体：
+	// 命中哪张表只看“当前实际在播哪个蒙太奇”，不看角色此刻站在地上还是空中
+	if (IsValid(SwordAirAttackMontage) && ActiveComboMontage == SwordAirAttackMontage)
+	{
+		return SwordAirAttackSteps;
+	}
+
 	// 只有“确实在播持剑蒙太奇”时才用持剑的伤害表，避免蒙太奇和配置错配
 	if (IsValid(SwordComboMontage) && ActiveComboMontage == SwordComboMontage)
 	{

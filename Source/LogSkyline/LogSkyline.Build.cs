@@ -25,6 +25,7 @@ public class LogSkyline : ModuleRules
 
 		PublicIncludePaths.AddRange(new string[] {
 			"LogSkyline",
+			"LogSkyline/Inventory",
 			"LogSkyline/Variant_Platforming",
 			"LogSkyline/Variant_Platforming/Animation",
 			"LogSkyline/Variant_Combat",

@@ -16,9 +16,9 @@ class UAnimMontage;
  *   父类负责「所有角色都有」的部分 —— 移动、跳跃、视角、连招框架、伤害判定、血条、死亡；
  *   本类负责「只有持剑角色才有」的部分 —— 随身的剑、拔剑 / 收剑流程、剑的连招配置。
  *
- * 父类对剑一无所知：它只留出四个虚函数口子（CanBeginAttack / IsActionLocked /
- * SelectComboMontage / GetActiveComboSteps），由本类接管「什么时候不能出招、
- * 用哪套动作、算哪张伤害表」。
+ * 父类对剑一无所知：它只留出五个虚函数口子（CanBeginAttack / IsActionLocked /
+ * SelectComboMontage / SelectAirAttackMontage / GetActiveComboSteps），由本类接管
+ * 「什么时候不能出招、用哪套动作、算哪张伤害表」。
  *
  * 注意本类**没有**重写 IsMoveLocked：父类用它在攻击期间拒绝移动输入，
  * 而换武器期间必须允许 WASD（空中靠它控制飘移方向），所以移动只锁攻击这一层。
@@ -42,6 +42,15 @@ private:
 protected:
 
 	// ========================================================================
+	//  零、输入
+	// ========================================================================
+
+	/** 拔剑 / 收剑键。绑定在本类，因为只有持剑角色才有这个动作；
+	 *  键位仍然配在 IMC_Default 里，父类不认识这个动作 */
+	UPROPERTY(EditDefaultsOnly, Category="Combat|Input")
+	UInputAction* DrawWeaponAction;
+
+	// ========================================================================
 	//  一、剑的动画资源
 	// ========================================================================
 
@@ -54,6 +63,12 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Combat|Animation")
 	UAnimMontage* DrawWeaponMontage;
 
+	/** 持剑状态下从空中按 A 播放的蒙太奇。单段：跳起来只出一刀，播完自然解锁。
+	 *  【注意】这条序列必须取消 Enable Root Motion（在动画序列上，不在蒙太奇上），
+	 *  否则角色会在半空原地悬停、落地位置对不上 */
+	UPROPERTY(EditDefaultsOnly, Category = "Combat|Animation")
+	UAnimMontage* SwordAirAttackMontage;
+
 	// ========================================================================
 	//  二、剑的连击配置
 	// ========================================================================
@@ -65,6 +80,13 @@ protected:
 		{ FName(TEXT("Melee01")), 1.0f },
 		{ FName(TEXT("Melee02")), 1.0f },
 		{ FName(TEXT("Melee03")), 2.0f }
+	};
+
+	/** 持剑空中攻击的伤害表。空中只有一段，所以只配一项（第 0 项的 SectionName 不参与跳段）。
+	 *  以后要做空中二连：把它扩成多项，并在空中蒙太奇里加同名 Section 即可，代码不用改 */
+	UPROPERTY(EditAnywhere, Category = "Combat|Combo")
+	TArray<FComboStepInfo> SwordAirAttackSteps = {
+		{ FName(TEXT("Default")), 2.0f }
 	};
 
 	// ========================================================================
@@ -94,6 +116,11 @@ protected:
 	/** 在父类初始化之后缓存背剑姿态（必须在任何拔剑动作之前） */
 	virtual void BeginPlay() override;
 
+	/** 在父类的绑定之外，额外接上拔剑键。
+	 *  【必须】第一行调用 Super::SetupPlayerInputComponent，
+	 *  否则跳跃 / 移动 / 视角 / 攻击四条绑定全部失效，而且不会报错 */
+	virtual void SetupPlayerInputComponent(class UInputComponent* PlayerInputComponent) override;
+
 	// ========================================================================
 	//  五、父类扩展点（override）
 	// ========================================================================
@@ -106,6 +133,9 @@ protected:
 
 	/** 持剑时用剑的连招，空手时退回父类（拳） */
 	virtual UAnimMontage* SelectComboMontage() const override;
+
+	/** 持剑时用剑的空中动作，空手时退回父类（父类返回空，即不做空中攻击） */
+	virtual UAnimMontage* SelectAirAttackMontage() const override;
 
 	/** 蒙太奇换到剑那一套，伤害表也要跟着换 */
 	virtual const TArray<FComboStepInfo>& GetActiveComboSteps() const override;

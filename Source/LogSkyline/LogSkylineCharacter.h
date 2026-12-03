@@ -15,6 +15,7 @@ class UCameraComponent;
 class UInputAction;
 class UAnimMontage;
 class UCombatLifeBar;
+class UInventoryComponent;
 struct FInputActionValue;
 
 /**
@@ -67,6 +68,12 @@ private:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
 	UCameraComponent* FollowCamera;
 
+	/** 背包。挂在父类上，所以假人、以后的 NPC 也能有；
+	 *  背包自身不关心主人是谁，只管槽位数组和增删规则。
+	 *  用 TObjectPtr 是 UE5 的写法（上面两个组件是模板留下的裸指针，两者都能被 GC 追踪） */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
+	TObjectPtr<UInventoryComponent> Inventory;
+
 protected:
 
 	// ========================================================================
@@ -92,6 +99,11 @@ protected:
 	/** 普攻 */
 	UPROPERTY(EditDefaultsOnly, Category = "Combat|Input")
 	UInputAction* AttackAction;
+
+	/** 蹲下。按下蹲、松开站：和跳跃一样由两个事件分别驱动，
+	 *  所以在 C++ 里占两个函数（DoCrouchStart / DoCrouchEnd） */
+	UPROPERTY(EditDefaultsOnly, Category="Input")
+	UInputAction* CrouchAction;
 
 	// ========================================================================
 	//  二、战斗 · 动画资源
@@ -129,6 +141,11 @@ protected:
 
 	/** 是否正在播攻击蒙太奇：用来忽略连按，防止打断当前动作（普通成员，不需要 UPROPERTY） */
 	bool bIsAttacking = false;
+
+	/** 本次攻击是否在空中发起。只被 IsMoveLocked 读取：
+	 *  地面连招靠根运动把人往前带，必须锁移动；空中攻击锁住会让角色在跳跃弧线上定住，
+	 *  玩家失去 WASD 控制。跟着 bIsAttacking 一起置位 / 清零 */
+	bool bIsAirAttacking = false;
 
 	/** 攻击中那次按键发生的游戏时刻，供 CheckCombo 回看是否落在窗口内 */
 	float CachedAttackInputTime = 0.0f;
@@ -232,6 +249,11 @@ protected:
 	 *  虚函数：持剑角色会重写它，在持剑时换成剑的连招 */
 	virtual UAnimMontage* SelectComboMontage() const;
 
+	/** 选出空中攻击的蒙太奇。基础角色没有空中动作，默认返回空 ——
+	 *  含义是「跳起来按 A 什么也不发生」，与旧版“空中直接拒绝出招”的行为一致。
+	 *  虚函数：有空中动作的角色重写它，DoAttack 会在下落时改调这个函数 */
+	virtual UAnimMontage* SelectAirAttackMontage() const;
+
 	/** 取出与 ActiveComboMontage 配套的连击配置，保证蒙太奇和伤害表不会错配。
 	 *  虚函数：和 SelectComboMontage 配对，蒙太奇换到哪一套，伤害表就要跟着换 */
 	virtual const TArray<FComboStepInfo>& GetActiveComboSteps() const;
@@ -287,6 +309,17 @@ public:
 	UFUNCTION(BlueprintCallable, Category="Input")
 	virtual void DoJumpEnd();
 
+	/** 蹲下（按下蹲键时调用）。攻击 / 换武器期间会被动作锁拒绝：
+	 *  连招是靠根运动把角色往前带，中途降低胶囊体高度会让动画和碰撞对不上 */
+	UFUNCTION(BlueprintCallable, Category="Input")
+	virtual void DoCrouchStart();
+
+	/** 站起（松开蹲键时调用）。这里不做动作锁判断：
+	 *  蹲下后开始攻击、攻击途中松手，如果拦住站起，玩家会一直卡在蹲姿直到再按一次 C。
+	 *  蹲姿只影响胶囊体高度，引擎自己会处理头顶空间不足的情况 */
+	UFUNCTION(BlueprintCallable, Category="Input")
+	virtual void DoCrouchEnd();
+
 	// ========================================================================
 	//  相机访问器
 	// ========================================================================
@@ -296,6 +329,9 @@ public:
 
 	/** 取跟随相机组件 */
 	FORCEINLINE class UCameraComponent* GetFollowCamera() const { return FollowCamera; }
+
+	/** 取背包组件。外部一律通过它访问背包，不要用 FindComponentByClass + Cast */
+	FORCEINLINE UInventoryComponent* GetInventory() const { return Inventory; }
 
 	// ========================================================================
 	//  ICombatAttacker 接口实现（由动画通知调用）
@@ -336,5 +372,14 @@ public:
 	/** 【临时测试】PIE 控制台输入 DamageSelf 1 给自己扣血，用来验证 HUD。验证完删掉 */
 	UFUNCTION(Exec)
 	void DamageSelf(float Amount = 1.0f);
+
+	/** 【临时测试】给背包加物品，参数是物品资产的路径。
+	 *  例：AddTestItem /Game/Myplayer/Items/DA_Herb 5 */
+	UFUNCTION(Exec)
+	void AddTestItem(const FString& AssetPath, int32 Amount = 1);
+
+	/** 【临时测试】把背包内容打到 Output Log */
+	UFUNCTION(Exec)
+	void DumpInventory();
 
 };
