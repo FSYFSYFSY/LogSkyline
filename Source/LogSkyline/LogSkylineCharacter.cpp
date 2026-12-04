@@ -21,6 +21,7 @@
 #include "Engine/DamageEvents.h"
 #include "Inventory/InventoryComponent.h"
 #include "Inventory/InventoryItem.h"
+#include "Inventory/InventoryWidget.h"
 
 
 // ============================================================================
@@ -131,6 +132,9 @@ void ALogSkylineCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 		EnhancedInputComponent->BindAction(CrouchAction, ETriggerEvent::Started, this, &ALogSkylineCharacter::DoCrouchStart);
 		EnhancedInputComponent->BindAction(CrouchAction, ETriggerEvent::Completed, this, &ALogSkylineCharacter::DoCrouchEnd);
 
+		// 背包：一键切换开 / 关，所以只绑 Started
+		EnhancedInputComponent->BindAction(InventoryAction, ETriggerEvent::Started, this, &ALogSkylineCharacter::DoToggleInventory);
+
 	}
 	else
 	{
@@ -142,8 +146,9 @@ bool ALogSkylineCharacter::IsActionLocked() const
 {
 	// 攻击要求角色保持位置与高度稳定：位移由根运动决定，
 	// 这期间任何额外的移动 / 跳跃 / 蹲下都会让动画和实际位置对不上。
-	// 子类（ASwordmanCharacter）会重写本函数，把换武器的两段时间也一起锁住
-	return bIsAttacking;
+	// 子类（ASwordmanCharacter）会重写本函数，把换武器的两段时间也一起锁住。
+	// 背包面板开着时同理：玩家在看界面，不该还能跳、蹲、拔武器
+	return bIsAttacking || bInventoryOpen;
 }
 
 bool ALogSkylineCharacter::IsMoveLocked() const
@@ -250,6 +255,60 @@ void ALogSkylineCharacter::DoCrouchEnd()
 	UnCrouch();
 }
 
+// ----------------------------------------------------------------------------
+//  背包界面（由输入驱动，所以留在「输入」这一块里）
+// ----------------------------------------------------------------------------
+
+void ALogSkylineCharacter::DoToggleInventory()
+{
+	if (!InventoryWidgetClass)
+	{
+		UE_LOG(LogLogSkyline, Warning, TEXT("[背包] 未配置 InventoryWidgetClass，界面无处创建。去 BP_MyplayerCharacter → 类默认值 → Inventory|UI 选一个 WBP"));
+		return;
+	}
+
+	// 懒创建：第一次打开才建，之后复用同一个实例。
+	// 面板不持有数据，复用不会导致两次打开内容不一致
+	if (!InventoryWidget)
+	{
+		InventoryWidget = CreateWidget<UInventoryWidget>(GetWorld(), InventoryWidgetClass);
+
+		if (!InventoryWidget)
+		{
+			return;
+		}
+	}
+
+	// 先记下切换前的状态：等切完再判断，会永远得到同一个结果
+	const bool bWasOpen = InventoryWidget->IsInViewport();
+	bInventoryOpen = !bWasOpen;
+
+	if (bWasOpen)
+	{
+		InventoryWidget->RemoveFromParent();
+	}
+	else
+	{
+		InventoryWidget->AddToViewport();
+	}
+
+	// 开着时屏蔽移动与视角，关掉时恢复。
+	// 这里用 Reset + Set 而不是成对传 true / false：引擎的实现是计数器
+	// （IgnoreMoveInput += ±1），成对传参一旦漏一次就会永久残留，
+	// 之后角色再也走不动，而且很难查
+	if (AController* OwningController = GetController())
+	{
+		OwningController->ResetIgnoreMoveInput();
+		OwningController->ResetIgnoreLookInput();
+
+		if (bInventoryOpen)
+		{
+			OwningController->SetIgnoreMoveInput(true);
+			OwningController->SetIgnoreLookInput(true);
+		}
+	}
+}
+
 
 // ============================================================================
 //  三、攻击与连击
@@ -257,9 +316,10 @@ void ALogSkylineCharacter::DoCrouchEnd()
 
 bool ALogSkylineCharacter::CanBeginAttack() const
 {
-	// 基础角色没有装备要切换，任何时候都能起手。
-	// 持剑角色会重写本函数，把「正在拔剑 / 收剑」也算作不许出招
-	return true;
+	// 基础角色没有装备要切换，平时任何时候都能起手。
+	// 持剑角色会重写本函数，把「正在拔剑 / 收剑」也算作不许出招。
+	// 背包开着时不出招：面板挡在屏幕上，此时出招玩家看不到自己在做什么
+	return !bInventoryOpen;
 }
 
 void ALogSkylineCharacter::DoAttack()
@@ -597,4 +657,10 @@ void ALogSkylineCharacter::DumpInventory()
 	{
 		Inventory->DumpToLog();
 	}
+}
+
+void ALogSkylineCharacter::ToggleInventory()
+{
+	// 只是给控制台一个入口：没配 IA_Inventory 时也能先看界面
+	DoToggleInventory();
 }

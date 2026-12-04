@@ -16,6 +16,7 @@ class UInputAction;
 class UAnimMontage;
 class UCombatLifeBar;
 class UInventoryComponent;
+class UInventoryWidget;
 struct FInputActionValue;
 
 /**
@@ -104,6 +105,10 @@ protected:
 	 *  所以在 C++ 里占两个函数（DoCrouchStart / DoCrouchEnd） */
 	UPROPERTY(EditDefaultsOnly, Category="Input")
 	UInputAction* CrouchAction;
+
+	/** 打开 / 关闭背包。一个动作驱动一次切换，不需要 Started + Completed 两路 */
+	UPROPERTY(EditDefaultsOnly, Category="Input")
+	UInputAction* InventoryAction;
 
 	// ========================================================================
 	//  二、战斗 · 动画资源
@@ -203,7 +208,24 @@ protected:
 	TObjectPtr<UCombatLifeBar> HUDWidget;
 
 	// ========================================================================
-	//  七、生命周期与输入转发
+	//  七、背包界面
+	// ========================================================================
+
+	/** 背包面板的控件类（WBP_Inventory）。不填时按 I 只会在日志里警告 */
+	UPROPERTY(EditDefaultsOnly, Category = "Inventory|UI")
+	TSubclassOf<UInventoryWidget> InventoryWidgetClass;
+
+	/** 背包面板实例。第一次打开时创建，之后复用同一个 ——
+	 *  界面不持有数据，所以关掉再开只需重新读一遍组件，不用重建控件树 */
+	UPROPERTY(Transient)
+	TObjectPtr<UInventoryWidget> InventoryWidget;
+
+	/** 背包面板是否开着。同时参与 IsActionLocked / CanBeginAttack：
+	 *  看背包时不该还能出招、跳、蹲、拔武器 */
+	bool bInventoryOpen = false;
+
+	// ========================================================================
+	//  八、生命周期与输入转发
 	// ========================================================================
 
 	/** 绑定输入动作 */
@@ -219,7 +241,7 @@ protected:
 	void Look(const FInputActionValue& Value);
 
 	// ========================================================================
-	//  八、战斗逻辑
+	//  九、战斗逻辑
 	// ========================================================================
 
 	/** 出招前的许可判断。基础角色没有装备要切换，一律放行；
@@ -259,7 +281,7 @@ protected:
 	virtual const TArray<FComboStepInfo>& GetActiveComboSteps() const;
 
 	// ========================================================================
-	//  九、死亡表现
+	//  十、死亡表现
 	// ========================================================================
 
 	/** 死亡时交给蓝图做表现（倒地动画 / 死亡音效 / Game Over）。C++ 只负责状态，表现留给蓝图 */
@@ -319,6 +341,13 @@ public:
 	 *  蹲姿只影响胶囊体高度，引擎自己会处理头顶空间不足的情况 */
 	UFUNCTION(BlueprintCallable, Category="Input")
 	virtual void DoCrouchEnd();
+
+	/** 打开 / 关闭背包面板。
+	 *  面板开着时屏蔽移动与视角输入 —— 否则 WASD 会让角色在面板背后照常跑动，
+	 *  而且玩家看不到自己在往哪走。
+	 *  这一版只做「查看」：不显示鼠标、不切 UI 输入模式，所以也不需要点击格子 */
+	UFUNCTION(BlueprintCallable, Category="Inventory")
+	void DoToggleInventory();
 
 	// ========================================================================
 	//  相机访问器
@@ -381,5 +410,9 @@ public:
 	/** 【临时测试】把背包内容打到 Output Log */
 	UFUNCTION(Exec)
 	void DumpInventory();
+
+	/** 控制台开关背包面板。没配 IA_Inventory 时也能先看界面长什么样 */
+	UFUNCTION(Exec)
+	void ToggleInventory();
 
 };
