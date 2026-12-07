@@ -22,6 +22,7 @@
 #include "Inventory/InventoryComponent.h"
 #include "Inventory/InventoryItem.h"
 #include "Inventory/InventoryWidget.h"
+#include "Interaction/PickupItem.h"
 
 
 // ============================================================================
@@ -134,6 +135,10 @@ void ALogSkylineCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 
 		// 背包：一键切换开 / 关，所以只绑 Started
 		EnhancedInputComponent->BindAction(InventoryAction, ETriggerEvent::Started, this, &ALogSkylineCharacter::DoToggleInventory);
+
+		// 交互（拾取）：按下 F 一次。有没有东西可捡由 DoInteract 自己判断，
+		// 所以这个动作永远绑着，不需要在靠近 / 离开时动态增删绑定
+		EnhancedInputComponent->BindAction(InteractAction, ETriggerEvent::Started, this, &ALogSkylineCharacter::DoInteract);
 
 	}
 	else
@@ -306,6 +311,60 @@ void ALogSkylineCharacter::DoToggleInventory()
 			OwningController->SetIgnoreMoveInput(true);
 			OwningController->SetIgnoreLookInput(true);
 		}
+	}
+}
+
+// ----------------------------------------------------------------------------
+//  场景交互（拾取）：同样由输入驱动，留在「输入」这一块里
+// ----------------------------------------------------------------------------
+
+void ALogSkylineCharacter::DoInteract()
+{
+	// 动作锁复用现有的：背包开着、攻击中、换武器中都不该顺手捡东西。
+	// 这里不单独写 if (bInventoryOpen)，否则以后加新的锁定条件要改两处
+	if (IsActionLocked())
+	{
+		return;
+	}
+
+	APickupItem* Pickup = CurrentPickup.Get();
+	if (!IsValid(Pickup))
+	{
+		// 弱指针在对象被销毁后不会立刻变空，所以这里还要再判一次有效性
+		CurrentPickup.Reset();
+		return;
+	}
+
+	// 只有「全部装下并销毁」才算成功。背包满 / 只装下一部分时，
+	// 物品还留在地上，当前可交互对象也要保留，玩家才能再按一次 F
+	if (Pickup->TryPickup(this))
+	{
+		CurrentPickup.Reset();
+	}
+}
+
+void ALogSkylineCharacter::SetCurrentPickup(APickupItem* InPickup)
+{
+	if (CurrentPickup.Get() == InPickup)
+	{
+		return;
+	}
+
+	// 先关旧的提示再开新的：两个拾取物挨得近时，屏幕上只该有一个「按 F 拾取」
+	if (APickupItem* PreviousPickup = CurrentPickup.Get())
+	{
+		// 旧的可能刚被销毁（拾取成功后立刻 Destroy），对着待销毁对象调函数会报访问空对象
+		if (IsValid(PreviousPickup))
+		{
+			PreviousPickup->SetPromptVisible(false);
+		}
+	}
+
+	CurrentPickup = InPickup;
+
+	if (InPickup)
+	{
+		InPickup->SetPromptVisible(true);
 	}
 }
 

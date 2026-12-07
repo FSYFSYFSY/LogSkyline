@@ -17,6 +17,7 @@ class UAnimMontage;
 class UCombatLifeBar;
 class UInventoryComponent;
 class UInventoryWidget;
+class APickupItem;
 struct FInputActionValue;
 
 /**
@@ -288,6 +289,19 @@ protected:
 	UFUNCTION(BlueprintImplementableEvent, Category = "Combat", meta = (DisplayName = "On Death"))
 	void BP_OnDeath();
 
+	// ========================================================================
+	//  十一、场景交互（拾取）
+	// ========================================================================
+
+	/** 交互（F）。和攻击、背包一样，按键在 C++ 里绑定，可交互物只提供入口 */
+	UPROPERTY(EditDefaultsOnly, Category="Input")
+	UInputAction* InteractAction;
+
+	/** 当前站在哪个可拾取物的触发球里。
+	 *  用 TWeakObjectPtr 而不是 TObjectPtr：拾取成功后那个 Actor 会被销毁，
+	 *  弱指针会自动变空，这边不需要额外监听销毁事件也不会攥着野指针 */
+	TWeakObjectPtr<APickupItem> CurrentPickup;
+
 public:
 
 	// ========================================================================
@@ -349,6 +363,11 @@ public:
 	UFUNCTION(BlueprintCallable, Category="Inventory")
 	void DoToggleInventory();
 
+	/** 交互：按 F 时调用。没有站在可交互物旁边就什么也不做。
+	 *  复用 IsActionLocked：看背包、攻击、换武器期间不该还能顺手捡东西 */
+	UFUNCTION(BlueprintCallable, Category="Interaction")
+	void DoInteract();
+
 	// ========================================================================
 	//  相机访问器
 	// ========================================================================
@@ -361,6 +380,12 @@ public:
 
 	/** 取背包组件。外部一律通过它访问背包，不要用 FindComponentByClass + Cast */
 	FORCEINLINE UInventoryComponent* GetInventory() const { return Inventory; }
+
+	/** 登记 / 清空「当前可交互对象」，由拾取物的重叠回调调用。
+	 *  切换时会关掉旧对象的提示、打开新对象的提示，保证屏幕上只有一个「按 F 拾取」 */
+	void SetCurrentPickup(APickupItem* InPickup);
+
+	FORCEINLINE APickupItem* GetCurrentPickup() const { return CurrentPickup.Get(); }
 
 	// ========================================================================
 	//  ICombatAttacker 接口实现（由动画通知调用）
